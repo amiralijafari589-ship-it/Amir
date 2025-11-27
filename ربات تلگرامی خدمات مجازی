@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+import logging
+import asyncio
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+
+# -------------------------
+# CONFIG
+# -------------------------
+TOKEN = "8418752191:AAGviFy_A4WFZH30R9ONl-zdclYfAuLHWR8"
+ADMINS = [123456789]  # آیدی عددی ادمین‌ها
+CHANNEL_ID = "@your_channel"  # برای اطلاع‌رسانی عمومی (اختیاری)
+
+# نمونه کاتالوگ (بعداً از DB بخوان)
+SERVICES = {
+    "فالوور اینستاگرام": [
+        {"id": "ig_f_1k", "title": "۱۰۰۰ فالوور واقعی", "price": 120000, "eta": "1-3 روز"},
+        {"id": "ig_f_5k", "title": "۵۰۰۰ فالوور واقعی", "price": 520000, "eta": "2-5 روز"},
+    ],
+    "بازدید تلگرام": [
+        {"id": "tg_v_10k", "title": "۱۰هزار ویو پست", "price": 150000, "eta": "ساعتی"},
+    ],
+}
+
+# -------------------------
+# STATE
+# -------------------------
+orders = {}        # order_id -> dict
+user_sessions = {} # user_id -> temporary data
+
+# -------------------------
+# LOGGING
+# -------------------------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("virtual-services-bot")
+
+# -------------------------
+# HELPERS
+# -------------------------
+def format_currency(amount):
+    return f"{amount:,} تومان"
+
+def gen_order_id(user_id: int) -> str:
+    ts = datetime.now().strftime("%Y%m%d%H%M%S")
+    return f"ORD-{user_id}-{ts}"
+
+def services_keyboard():
+    buttons = []
+    for cat, items in SERVICES.items():
+        buttons.append([InlineKeyboardButton(text=f"📂 {cat}", callback_data=f"CAT|{cat}")])
+    return InlineKeyboardMarkup(buttons)
+
+def items_keyboard(category):
+    items = SERVICES.get(category, [])
+    buttons = []
+    for item in items:
+        label = f"{item['title']} | {format_currency(item['price'])} | {item['eta']}"
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"ITEM|{item['id']}|{category}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ بازگشت", callback_data="BACK|CATS")])
+    return InlineKeyboardMarkup(buttons)
+
+# -------------------------
+# COMMANDS
+# -------------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "به ربات خدمات مجازی خوش آمدید ✨\n"
+        "با دکمه‌ها دسته‌ها را ببینید و سفارش بدهید.",
+        reply_markup=services_keyboard()
+    )
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "دستورات:\n"
+        "/start شروع\n"
+        "/services نمایش خدمات\n"
+        "/status شناسه_سفارش → وضعیت\n"
+        "/contact ارتباط با پشتیبانی"
+    )
+
+async def services_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("دسته‌های خدمات:", reply_markup=services_keyboard())
+
+async def contact_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("برای پشتیبانی، پیام بدهید یا شناسه سفارش را ارسال کنید.")
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    if not args:
+        await update.message.reply_text("شناسه سفارش را وارد کنید: /status ORD-...")
+        return
+    order_id = args[0]
+    order = orders.get(order_id)
+    if not order:
+        await update.message.reply_text("❌ سفارش یافت نشد.")
+        return
+    msg = (
+        f"شناسه: {order_id}\n"
+        f"خدمت: {order['item_title']}\n"
+        f"مبلغ: {format_currency(order['price'])}\n"
+        f"وضعیت: {order['status']}\n"
+        f"جزئیات: {order.get('details','-')}\n"
+        f"زمان ثبت: {order['created_at']}"
+    )
+    await update.message.reply_text(msg)
+
+# -------------------------
+# CALLBACKS (INLINE)
+# -------------------------
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data
+    if data.startswith("CAT|"):
+        category = data.split("|", 1)[1]
+        await query.edit_message_text(
+            text=f"دسته: {category}\nآیتم‌ها را انتخاب کنید:",
+            reply_markup=items_keyboard(category)
+        )
+    elif data.startswith("ITEM|"):
+        _, item_id, category = data.split("|")
+        item = next((x for x in SERVICES[category] if x["id"] == item_id), None)
+        if not item:
+            await query.edit_message_text("❌ آیتم یافت نشد.")
+            return
+
+        # ایجاد سفارش در Session و درخواست جزئیات
+        user_id = query.from_user.id
+        order_id = gen_order_id(user_id)
+        user_sessions[user_id] = {
+            "order_id": order_id,
+            "item_id": item_id,
+            "item_title": item["title"],
+            "price": item["price"],
+            "stage": "WAIT_DETAILS",
+            "category": category
+        }
+        await query.edit_message_text(
+            text=(
+                f"🧾 پیش‌فاکتور:\n"
+                f"- خدمت: {item['title']}\n"
+                f"- مبلغ: {format_currency(item['price'])}\n"
+                f"- زمان تحویل: {item['eta']}\n\n"
+                "🔎 لطفاً جزئیات مورد نیاز (لینک/یوزرنیم/ID و توضیحات) را ارسال کنید."
+            )
+        )
+    elif data == "BACK|CATS":
+        await query.edit_message_text("دسته‌های خدمات:", reply_markup=services_keyboard())
+
+# -------------------------
+# MESSAGE HANDLER (DETAILS & ADMIN)
+# -------------------------
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text = update.message.text.strip()
+
+    # اگر کاربر در مرحله وارد کردن جزئیات است
+    session = user_sessions.get(user_id)
+    if session and session.get("stage") == "WAIT_DETAILS":
+        order_id = session["order_id"]
+        # ذخیره سفارش
+        orders[order_id] = {
+            "user_id": user_id,
+            "item_id": session["item_id"],
+            "item_title": session["item_title"],
+            "price": session["price"],
+            "details": text,
+            "status": "در انتظار پرداخت",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M")
+        }
+        # پاک کردن Session
+        user_sessions.pop(user_id, None)
+
+        # ارسال فاکتور و لینک پرداخت (نمونه: لینک ساختگی)
+        pay_link = f"https://your-gateway.example/pay?order_id={order_id}&amount={orders[order_id]['price']}"
+        await update.message.reply_text(
+            f"✅ سفارش ثبت شد.\nشناسه: {order_id}\n"
+            f"مبلغ: {format_currency(orders[order_id]['price'])}\n"
+            f"وضعیت: در انتظار پرداخت\n\n"
+            f"پرداخت: {pay_link}\n\n"
+            "پس از پرداخت، رسید را ارسال کنید."
+        )
+        # اطلاع به کانال (اختیاری)
+        if CHANNEL_ID:
+            await context.bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=f"🆕 سفارش جدید: {order_id} | {orders[order_id]['item_title']} | {format_currency(orders[order_id]['price'])}"
+            )
+        return
+
+    # دستورات ادمین
+    if user_id in ADMINS and text.startswith("setstatus"):
+        # فرمت: setstatus ORD-... وضعیت_جدید
+        try:
+            _, oid, new_status = text.split(maxsplit=2)
+            if oid in orders:
+                orders[oid]["status"] = new_status
+                await update.message.reply_text(f"✅ وضعیت سفارش {oid} → {new_status}")
+                # اطلاع به کاربر
+                await context.bot.send_message(chat_id=orders[oid]["user_id"], text=f"وضعیت سفارش شما به '{new_status}' تغییر کرد.")
+            else:
+                await update.message.reply_text("❌ سفارش یافت نشد.")
+        except Exception as e:
+            await update.message.reply_text("فرمت: setstatus ORD-... وضعیت")
+            logger.error(e)
+        return
+
+# -------------------------
+# MAIN
+# -------------------------
+async def main():
+    app = ApplicationBuilder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("services", services_cmd))
+    app.add_handler(CommandHandler("contact", contact_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), on_text))
+
+    logging.info("Bot is running...")
+    await app.run_polling()
+
+if __name__ == "__main__":
+    asyncio.run(main())
